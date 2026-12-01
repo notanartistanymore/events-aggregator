@@ -18,7 +18,8 @@ def test_create_ticket_uses_provider_and_saves_registration():
         future = datetime.now(timezone.utc) + timedelta(days=3)
         events = AsyncMock()
         events.get.return_value = SimpleNamespace(
-            status=EventStatus.PUBLISHED, event_time=future, registration_deadline=future
+            status=EventStatus.PUBLISHED, event_time=future, registration_deadline=future,
+            name="Concert",
         )
         provider = AsyncMock()
         provider.get_seats.return_value = {"seats": ["A1"]}
@@ -37,7 +38,8 @@ def test_create_ticket_uses_provider_and_saves_registration():
         provider.register.assert_awaited_once_with(
             event_id, "Ivan", "Ivanov", "ivan@example.com", "A1"
         )
-        tickets.save.assert_awaited_once_with(ticket_id, data)
+        assert tickets.save.await_args.args == (ticket_id, data)
+        assert len(tickets.save.await_args.kwargs["request_hash"]) == 64
         cache.invalidate.assert_called_once_with(event_id)
 
     asyncio.run(run())

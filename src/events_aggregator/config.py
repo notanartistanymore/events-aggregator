@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     sync_interval_seconds: int = 86400
     enable_background_sync: bool = True
     provider_timeout: float = 20.0
+    capashino_url: str = "http://student-system-capashino-web.student-system-capashino.svc:8000"
+    capashino_api_token: str = Field(
+        default="", validation_alias=AliasChoices("CAPASHINO_API_TOKEN", "CAPASHINO_API_KEY")
+    )
+    outbox_interval_seconds: float = Field(default=5.0, gt=0)
+    outbox_batch_size: int = Field(default=20, ge=1)
+    enable_outbox_worker: bool = True
+    idempotency_ttl_seconds: int = Field(default=86400, ge=0)
+    sentry_dsn: str = Field(default="", validation_alias=AliasChoices("SENTRY_DSN", "GLITCHTIP_DSN"))
 
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 

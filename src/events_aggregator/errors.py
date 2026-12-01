@@ -44,3 +44,7 @@ class ProviderRateLimited(DomainError):
 
 class ProviderUnavailable(DomainError):
     pass
+
+
+class IdempotencyConflict(DomainError):
+    pass
