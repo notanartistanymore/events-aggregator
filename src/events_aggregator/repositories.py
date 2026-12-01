@@ -1,11 +1,18 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from events_aggregator.models import Event, Place, SyncState, Ticket
+from events_aggregator.models import (
+    Event,
+    IdempotencyRecord,
+    OutboxEvent,
+    Place,
+    SyncState,
+    Ticket,
+)
 from events_aggregator.statuses import SyncStatus
 
 
@@ -96,7 +103,7 @@ class TicketRepository:
     async def get(self, ticket_id: UUID) -> Ticket | None:
         return await self.session.get(Ticket, ticket_id)
 
-    async def save(self, ticket_id: UUID, req) -> None:
+    async def save(self, ticket_id: UUID, req, *, event_name: str | None = None, request_hash: str | None = None) -> None:
         ticket = await self.get(ticket_id)
         if ticket is None:
             ticket = Ticket(ticket_id=ticket_id)
@@ -107,7 +114,44 @@ class TicketRepository:
         ticket.email = str(req.email)
         ticket.seat = req.seat
         ticket.created_at = datetime.now(timezone.utc)
+        self.session.add(
+            OutboxEvent(
+                event_type="ticket_purchased",
+                payload={
+                    "ticket_id": str(ticket_id),
+                    "message": f"Вы успешно зарегистрированы на мероприятие - {event_name or req.event_id}",
+                },
+            )
+        )
+        if req.idempotency_key is not None:
+            self.session.add(
+                IdempotencyRecord(
+                    key=req.idempotency_key,
+                    request_hash=request_hash,
+                    ticket_id=ticket_id,
+                )
+            )
         await self.session.commit()
+
+    async def get_idempotency(self, key: str) -> IdempotencyRecord | None:
+        from events_aggregator.config import get_settings
+
+        record = await self.session.get(IdempotencyRecord, key)
+        if record is None:
+            return None
+        ttl = get_settings().idempotency_ttl_seconds
+        if ttl and record.created_at + timedelta(seconds=ttl) <= datetime.now(timezone.utc):
+            await self.session.delete(record)
+            await self.session.flush()
+            return None
+        return record
+
+    async def lock_idempotency(self, key: str) -> None:
+        # Transaction-scoped lock protects concurrent retries from duplicate provider calls.
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": key},
+        )
 
     async def delete(self, ticket: Ticket) -> None:
         await self.session.delete(ticket)

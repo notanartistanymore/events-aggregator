@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Protocol
@@ -10,6 +12,7 @@ from events_aggregator.errors import (
     EventAlreadyStarted,
     EventNotFound,
     EventNotPublished,
+    IdempotencyConflict,
     ProviderAuthenticationFailed,
     ProviderRateLimited,
     ProviderRejected,
@@ -33,7 +36,9 @@ class EventLookup(Protocol):
 
 class TicketStore(Protocol):
     async def get(self, ticket_id: UUID): ...
-    async def save(self, ticket_id: UUID, req: TicketCreate): ...
+    async def save(self, ticket_id: UUID, req: TicketCreate, *, event_name=None, request_hash=None): ...
+    async def get_idempotency(self, key: str): ...
+    async def lock_idempotency(self, key: str): ...
     async def delete(self, ticket): ...
 
 
@@ -63,6 +68,19 @@ class TicketService:
         self.cache = cache
 
     async def create(self, data: TicketCreate) -> UUID:
+        request_hash = hashlib.sha256(
+            json.dumps(
+                data.model_dump(mode="json", exclude={"idempotency_key"}),
+                sort_keys=True, ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if data.idempotency_key:
+            await self.tickets.lock_idempotency(data.idempotency_key)
+            saved = await self.tickets.get_idempotency(data.idempotency_key)
+            if saved is not None:
+                if saved.request_hash != request_hash:
+                    raise IdempotencyConflict("Idempotency key already used for different data")
+                return saved.ticket_id
         event = await self.events.get(data.event_id)
         if event is None:
             raise EventNotFound("Event not found")
@@ -81,7 +99,9 @@ class TicketService:
         except httpx.HTTPError as exc:
             raise provider_error(exc) from exc
         ticket_id = UUID(result["ticket_id"])
-        await self.tickets.save(ticket_id, data)
+        await self.tickets.save(
+            ticket_id, data, event_name=event.name, request_hash=request_hash
+        )
         self.cache.invalidate(data.event_id)
         return ticket_id
 

@@ -6,10 +6,12 @@ from math import ceil
 from uuid import UUID
 
 import httpx
+import sentry_sdk
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from events_aggregator.cache import SeatsCache
@@ -20,6 +22,7 @@ from events_aggregator.errors import (
     EventAlreadyStarted,
     EventNotFound,
     EventNotPublished,
+    IdempotencyConflict,
     ProviderAuthenticationFailed,
     ProviderRateLimited,
     ProviderRejected,
@@ -30,6 +33,7 @@ from events_aggregator.errors import (
     TicketNotFound,
 )
 from events_aggregator.events_provider import EventsProviderClient
+from events_aggregator.outbox import OutboxWorker, scheduled_outbox
 from events_aggregator.repositories import EventRepository, TicketRepository
 from events_aggregator.schemas import (
     EventDetail,
@@ -45,9 +49,14 @@ from events_aggregator.services import SeatsService, Synchronizer, TicketService
 logging.basicConfig(level=logging.INFO)
 settings = get_settings()
 cache = SeatsCache(ttl=30)
+if settings.sentry_dsn:
+    sentry_sdk.init(
+        dsn=settings.sentry_dsn, integrations=[FastApiIntegration()], traces_sample_rate=0.0
+    )
 
 ERROR_STATUSES = {
     EventNotFound: 404,
+    IdempotencyConflict: 409,
     TicketNotFound: 404,
     ProviderResourceNotFound: 404,
     EventNotPublished: 400,
@@ -94,12 +103,28 @@ async def lifespan(app: FastAPI):
             if settings.enable_background_sync
             else None
         )
+        outbox_worker = OutboxWorker(
+            get_session_factory(),
+            http_client,
+            settings.capashino_url,
+            settings.capashino_api_token or settings.lms_token,
+            settings.outbox_batch_size,
+        )
+        outbox_task = (
+            asyncio.create_task(
+                scheduled_outbox(stop, outbox_worker, settings.outbox_interval_seconds)
+            )
+            if settings.enable_outbox_worker
+            else None
+        )
         try:
             yield
         finally:
             stop.set()
             if task is not None:
                 await task
+            if outbox_task is not None:
+                await outbox_task
     await get_async_engine().dispose()
 
 
@@ -171,7 +196,14 @@ async def event_seats(event_id: UUID, request: Request, db: AsyncSession = Depen
     return SeatsResponse(event_id=event_id, available_seats=seats)
 
 
-@app.post("/api/tickets", status_code=201, response_model=TicketCreated, tags=["Tickets"])
+@app.post(
+    "/api/tickets", status_code=201, response_model=TicketCreated, tags=["Tickets"],
+    responses={
+        400: {"description": "Invalid request or registration rejected"},
+        409: {"description": "Idempotency key already used with different data"},
+    },
+    description="Optional idempotency_key: repeated identical requests return the original ticket.",
+)
 async def create_ticket(body: TicketCreate, request: Request, db: AsyncSession = Depends(get_db)):
     service = TicketService(
         request.app.state.provider, EventRepository(db), TicketRepository(db), cache
