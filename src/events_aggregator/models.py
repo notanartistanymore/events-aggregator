@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from events_aggregator.database import Base
-from events_aggregator.statuses import EventStatus, SyncStatus
+from events_aggregator.statuses import EventStatus, OutboxStatus, SyncStatus
 
 
 class Place(Base):
@@ -51,7 +51,11 @@ class OutboxEvent(Base):
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    status: Mapped[str] = mapped_column(
+    String(20),
+    default=OutboxStatus.PENDING,
+    nullable=False,
+)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

@@ -7,7 +7,7 @@ from uuid import UUID
 
 import httpx
 import sentry_sdk
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -186,7 +186,7 @@ async def get_events(
 async def event_detail(event_id: UUID, db: AsyncSession = Depends(get_db)):
     event = await EventRepository(db).get(event_id)
     if event is None:
-        raise HTTPException(404, "Event not found")
+        raise EventNotFound("Event not found")
     return EventDetail.model_validate(event)
 
 
@@ -197,7 +197,10 @@ async def event_seats(event_id: UUID, request: Request, db: AsyncSession = Depen
 
 
 @app.post(
-    "/api/tickets", status_code=201, response_model=TicketCreated, tags=["Tickets"],
+    "/api/tickets",
+    status_code=201,
+    response_model=TicketCreated,
+    tags=["Tickets"],
     responses={
         400: {"description": "Invalid request or registration rejected"},
         409: {"description": "Idempotency key already used with different data"},
@@ -206,7 +209,10 @@ async def event_seats(event_id: UUID, request: Request, db: AsyncSession = Depen
 )
 async def create_ticket(body: TicketCreate, request: Request, db: AsyncSession = Depends(get_db)):
     service = TicketService(
-        request.app.state.provider, EventRepository(db), TicketRepository(db), cache
+        request.app.state.provider,
+        EventRepository(db),
+        TicketRepository(db, settings.idempotency_ttl_seconds),
+        cache,
     )
     return TicketCreated(ticket_id=await service.create(body))
 
@@ -214,7 +220,10 @@ async def create_ticket(body: TicketCreate, request: Request, db: AsyncSession =
 @app.delete("/api/tickets/{ticket_id}", response_model=SuccessResponse, tags=["Tickets"])
 async def delete_ticket(ticket_id: UUID, request: Request, db: AsyncSession = Depends(get_db)):
     service = TicketService(
-        request.app.state.provider, EventRepository(db), TicketRepository(db), cache
+        request.app.state.provider,
+        EventRepository(db),
+        TicketRepository(db, settings.idempotency_ttl_seconds),
+        cache,
     )
     await service.cancel(ticket_id)
     return SuccessResponse(success=True)

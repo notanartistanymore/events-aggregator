@@ -1,7 +1,6 @@
 from collections.abc import AsyncIterator
 from functools import lru_cache
 
-from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -10,12 +9,6 @@ from events_aggregator.config import get_settings
 
 class Base(DeclarativeBase):
     pass
-
-
-@lru_cache
-def get_engine():
-    """Synchronous engine retained for Alembic migrations."""
-    return create_engine(get_settings().database_url, pool_pre_ping=True)
 
 
 @lru_cache
