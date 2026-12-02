@@ -23,9 +23,10 @@ from events_aggregator.errors import (
     TicketNotFound,
 )
 from events_aggregator.events_provider import EventsPaginator, EventsProviderClient
+from events_aggregator.models import OutboxEvent
 from events_aggregator.repositories import EventRepository, SyncRepository
 from events_aggregator.schemas import TicketCreate
-from events_aggregator.statuses import EventStatus, SyncStatus
+from events_aggregator.statuses import EventStatus, OutboxEventType, SyncStatus
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,14 @@ class EventLookup(Protocol):
 
 class TicketStore(Protocol):
     async def get(self, ticket_id: UUID): ...
-    async def save(self, ticket_id: UUID, req: TicketCreate, *, event_name=None, request_hash=None): ...
+    async def save(
+        self,
+        ticket_id: UUID,
+        req: TicketCreate,
+        *,
+        outbox_event: OutboxEvent,
+        request_hash: str | None = None,
+    ): ...
     async def get_idempotency(self, key: str): ...
     async def lock_idempotency(self, key: str): ...
     async def delete(self, ticket): ...
@@ -71,7 +79,8 @@ class TicketService:
         request_hash = hashlib.sha256(
             json.dumps(
                 data.model_dump(mode="json", exclude={"idempotency_key"}),
-                sort_keys=True, ensure_ascii=False,
+                sort_keys=True,
+                ensure_ascii=False,
             ).encode("utf-8")
         ).hexdigest()
         if data.idempotency_key:
@@ -99,9 +108,25 @@ class TicketService:
         except httpx.HTTPError as exc:
             raise provider_error(exc) from exc
         ticket_id = UUID(result["ticket_id"])
-        await self.tickets.save(
-            ticket_id, data, event_name=event.name, request_hash=request_hash
+
+        outbox_event = OutboxEvent(
+            event_type=OutboxEventType.TICKET_PURCHASED,
+            payload={
+                "ticket_id": str(ticket_id),
+                "message": (
+                    "Вы успешно зарегистрированы на мероприятие - "
+                    f"{event.name or data.event_id}"
+                ),
+            },
         )
+
+        await self.tickets.save(
+            ticket_id,
+            data,
+            outbox_event=outbox_event,
+            request_hash=request_hash,
+        )
+
         self.cache.invalidate(data.event_id)
         return ticket_id
 

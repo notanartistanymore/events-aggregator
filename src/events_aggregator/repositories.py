@@ -97,13 +97,25 @@ class EventRepository:
 
 
 class TicketRepository:
-    def __init__(self, session: AsyncSession):
+    def __init__(
+        self,
+        session: AsyncSession,
+        idempotency_ttl_seconds: int,
+    ):
         self.session = session
+        self.idempotency_ttl_seconds = idempotency_ttl_seconds
 
     async def get(self, ticket_id: UUID) -> Ticket | None:
         return await self.session.get(Ticket, ticket_id)
 
-    async def save(self, ticket_id: UUID, req, *, event_name: str | None = None, request_hash: str | None = None) -> None:
+    async def save(
+        self,
+        ticket_id: UUID,
+        req,
+        *,
+        outbox_event: OutboxEvent,
+        request_hash: str | None = None,
+    ) -> None:
         ticket = await self.get(ticket_id)
         if ticket is None:
             ticket = Ticket(ticket_id=ticket_id)
@@ -114,15 +126,7 @@ class TicketRepository:
         ticket.email = str(req.email)
         ticket.seat = req.seat
         ticket.created_at = datetime.now(timezone.utc)
-        self.session.add(
-            OutboxEvent(
-                event_type="ticket_purchased",
-                payload={
-                    "ticket_id": str(ticket_id),
-                    "message": f"Вы успешно зарегистрированы на мероприятие - {event_name or req.event_id}",
-                },
-            )
-        )
+        self.session.add(outbox_event)
         if req.idempotency_key is not None:
             self.session.add(
                 IdempotencyRecord(
@@ -134,12 +138,10 @@ class TicketRepository:
         await self.session.commit()
 
     async def get_idempotency(self, key: str) -> IdempotencyRecord | None:
-        from events_aggregator.config import get_settings
-
         record = await self.session.get(IdempotencyRecord, key)
         if record is None:
             return None
-        ttl = get_settings().idempotency_ttl_seconds
+        ttl = self.idempotency_ttl_seconds
         if ttl and record.created_at + timedelta(seconds=ttl) <= datetime.now(timezone.utc):
             await self.session.delete(record)
             await self.session.flush()
@@ -147,7 +149,6 @@ class TicketRepository:
         return record
 
     async def lock_idempotency(self, key: str) -> None:
-        # Transaction-scoped lock protects concurrent retries from duplicate provider calls.
         await self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": key},

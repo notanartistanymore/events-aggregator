@@ -1,20 +1,22 @@
-"""Transactional outbox dispatcher. One coroutine per application process."""
-
 import asyncio
 import logging
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 from uuid import UUID
 
 import httpx
 from sqlalchemy import select
 
 from events_aggregator.models import OutboxEvent
+from events_aggregator.statuses import OutboxEventType, OutboxStatus
 
 logger = logging.getLogger(__name__)
 
 
 class OutboxWorker:
-    def __init__(self, session_factory, client: httpx.AsyncClient, url: str, api_key: str, batch_size: int):
+    def __init__(
+        self, session_factory, client: httpx.AsyncClient, url: str, api_key: str, batch_size: int
+    ):
         self.session_factory = session_factory
         self.client = client
         self.url = url.rstrip("/")
@@ -27,24 +29,27 @@ class OutboxWorker:
             return 0
         processed = 0
         async with self.session_factory() as session:
-            # Skip locked records to support multiple concurrent worker instances.
             pending = await session.scalars(
                 select(OutboxEvent)
-                .where(OutboxEvent.status == "pending")
-                .order_by(OutboxEvent.last_attempt_at.asc().nulls_first(),
-                          OutboxEvent.created_at, OutboxEvent.id)
+                .where(OutboxEvent.status == OutboxStatus.PENDING)
+                .order_by(
+                    OutboxEvent.last_attempt_at.asc().nulls_first(),
+                    OutboxEvent.created_at,
+                    OutboxEvent.id,
+                )
                 .limit(self.batch_size)
                 .with_for_update(skip_locked=True)
             )
             for item in pending.all():
                 item.last_attempt_at = datetime.now(timezone.utc)
-                if item.event_type != "ticket_purchased":
-                    logger.error("Unknown outbox event type %s", item.event_type)
+                if item.event_type != OutboxEventType.TICKET_PURCHASED:
+                    logger.error("Unknown outbox event type: %s", item.event_type)
+                    item.status = OutboxStatus.FAILED
                     continue
                 payload = item.payload
                 try:
                     response = await self.client.post(
-                        f"{self.url}/api/notifications",
+                        urljoin(self.url, "/api/notifications"),
                         headers={"X-API-Key": self.api_key},
                         json={
                             "message": payload["message"],
@@ -54,12 +59,13 @@ class OutboxWorker:
                     )
                     response.raise_for_status()
                     if response.status_code != 201:
-                        raise ValueError(f"Capashino returned unexpected status {response.status_code}")
+                        raise ValueError(
+                            f"Capashino returned unexpected status {response.status_code}"
+                        )
                 except (httpx.HTTPError, ValueError, KeyError) as exc:
                     logger.warning("Outbox send failed for %s: %s", item.id, exc)
-                    # No status change on failed delivery; retry later.
                 else:
-                    item.status = "sent"
+                    item.status = OutboxStatus.SENT
                     processed += 1
             await session.commit()
         return processed

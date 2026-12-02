@@ -38,7 +38,9 @@ class Settings(BaseSettings):
     outbox_batch_size: int = Field(default=20, ge=1)
     enable_outbox_worker: bool = True
     idempotency_ttl_seconds: int = Field(default=86400, ge=0)
-    sentry_dsn: str = Field(default="", validation_alias=AliasChoices("SENTRY_DSN", "GLITCHTIP_DSN"))
+    sentry_dsn: str = Field(
+        default="", validation_alias=AliasChoices("SENTRY_DSN", "GLITCHTIP_DSN")
+    )
 
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
