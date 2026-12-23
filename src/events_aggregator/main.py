@@ -10,7 +10,8 @@ import sentry_sdk
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,12 @@ from events_aggregator.errors import (
     TicketNotFound,
 )
 from events_aggregator.events_provider import EventsProviderClient
+from events_aggregator.metrics import (
+    events_total,
+    tickets_cancelled_total,
+    tickets_created_total,
+)
+from events_aggregator.middleware import MetricsMiddleware
 from events_aggregator.outbox import OutboxWorker, scheduled_outbox
 from events_aggregator.repositories import EventRepository, TicketRepository
 from events_aggregator.schemas import (
@@ -129,6 +136,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Events Aggregator", lifespan=lifespan)
+app.add_middleware(MetricsMiddleware)
 
 
 @app.exception_handler(DomainError)
@@ -147,6 +155,24 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
 @app.get("/api/health", tags=["Dev"])
 async def health_check():
     return {"status": "ok"}
+
+
+@app.get("/metrics", tags=["Monitoring"])
+async def metrics(db: AsyncSession = Depends(get_db)):
+    events_repo = EventRepository(db)
+    tickets_repo = TicketRepository(
+        db,
+        settings.idempotency_ttl_seconds,
+    )
+
+    events_total.set(await events_repo.count())
+    tickets_created_total.set(await tickets_repo.count())
+    tickets_cancelled_total.set(await tickets_repo.count_cancelled())
+
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+    )
 
 
 @app.post("/api/sync/trigger", tags=["Sync"])

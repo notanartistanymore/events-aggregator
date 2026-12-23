@@ -1,9 +1,16 @@
+import re
+import time
 from collections.abc import AsyncIterator
 from datetime import date
 from urllib.parse import parse_qs, urljoin, urlparse
 from uuid import UUID
 
 import httpx
+
+from events_aggregator.metrics import (
+    events_provider_request_duration_seconds,
+    events_provider_requests_total,
+)
 
 
 class EventsProviderClient:
@@ -22,15 +29,38 @@ class EventsProviderClient:
     async def _request(self, method: str, path: str, *, params=None, json=None) -> dict:
         if self.client is None:
             raise RuntimeError("EventsProviderClient requires a running AsyncClient")
-        response = await self.client.request(
-            method,
-            urljoin(self.api_url, path.lstrip("/")),
-            headers=self.headers,
-            params=params,
-            json=json,
+
+        endpoint = re.sub(
+            r"/api/events/[^/]+/",
+            "/api/events/{event_id}/",
+            path,
         )
-        response.raise_for_status()
-        return response.json()
+
+        start_time = time.monotonic()
+        status = "error"
+
+        try:
+            response = await self.client.request(
+                method,
+                urljoin(self.api_url, path.lstrip("/")),
+                headers=self.headers,
+                params=params,
+                json=json,
+            )
+
+            status = str(response.status_code)
+            response.raise_for_status()
+            return response.json()
+
+        finally:
+            events_provider_requests_total.labels(
+                endpoint=endpoint,
+                status=status,
+            ).inc()
+
+            events_provider_request_duration_seconds.labels(
+                endpoint=endpoint,
+            ).observe(time.monotonic() - start_time)
 
     async def get_events(self, changed_at: str, cursor: str | None = None) -> dict:
         params = {"changed_at": changed_at}

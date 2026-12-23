@@ -95,6 +95,11 @@ class EventRepository:
             )
         )
 
+    # NEW: подсчёт всех событий для Prometheus
+    async def count(self) -> int:
+        result = await self.session.scalar(select(func.count()).select_from(Event))
+        return result or 0
+
 
 class TicketRepository:
     def __init__(
@@ -105,8 +110,14 @@ class TicketRepository:
         self.session = session
         self.idempotency_ttl_seconds = idempotency_ttl_seconds
 
+    # CHANGED: не возвращаем отменённые билеты
     async def get(self, ticket_id: UUID) -> Ticket | None:
-        return await self.session.get(Ticket, ticket_id)
+        ticket = await self.session.get(Ticket, ticket_id)
+
+        if ticket is None or ticket.is_cancelled:
+            return None
+
+        return ticket
 
     async def save(
         self,
@@ -116,17 +127,23 @@ class TicketRepository:
         outbox_event: OutboxEvent,
         request_hash: str | None = None,
     ) -> None:
-        ticket = await self.get(ticket_id)
+        # CHANGED: ищем билет независимо от статуса отмены
+        ticket = await self.session.get(Ticket, ticket_id)
+
         if ticket is None:
             ticket = Ticket(ticket_id=ticket_id)
             self.session.add(ticket)
+
         ticket.event_id = req.event_id
         ticket.first_name = req.first_name
         ticket.last_name = req.last_name
         ticket.email = str(req.email)
         ticket.seat = req.seat
         ticket.created_at = datetime.now(timezone.utc)
+        ticket.is_cancelled = False
+
         self.session.add(outbox_event)
+
         if req.idempotency_key is not None:
             self.session.add(
                 IdempotencyRecord(
@@ -135,6 +152,7 @@ class TicketRepository:
                     ticket_id=ticket_id,
                 )
             )
+
         await self.session.commit()
 
     async def get_idempotency(self, key: str) -> IdempotencyRecord | None:
@@ -154,9 +172,22 @@ class TicketRepository:
             {"key": key},
         )
 
+    # CHANGED: мягкое удаление билета
     async def delete(self, ticket: Ticket) -> None:
-        await self.session.delete(ticket)
+        ticket.is_cancelled = True
         await self.session.commit()
+
+    # NEW: подсчёт всех созданных билетов
+    async def count(self) -> int:
+        result = await self.session.scalar(select(func.count()).select_from(Ticket))
+        return result or 0
+
+    # NEW: подсчёт отменённых билетов
+    async def count_cancelled(self) -> int:
+        result = await self.session.scalar(
+            select(func.count()).select_from(Ticket).where(Ticket.is_cancelled.is_(True))
+        )
+        return result or 0
 
 
 class SyncRepository:
